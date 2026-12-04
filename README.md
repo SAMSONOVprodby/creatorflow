@@ -2,7 +2,7 @@
 
 **CreatorFlow** is a Python-based media processing project designed to simplify file conversion and content preparation workflows for creators.
 
-> 🚧 **Project status:** Early development. The image conversion core (DEV-004) is implemented and tested. Image conversion is currently available as a Python service; an HTTP conversion endpoint is planned for DEV-005.
+> 🚧 **Project status:** Early development. The image conversion core (DEV-004) and REST API (DEV-005) are implemented and tested. Image conversion is available through both a Python service and an HTTP upload/download endpoint.
 
 ## Overview
 
@@ -18,19 +18,21 @@ The long-term goal is to help content creators automate repetitive media prepara
 - Image validation for JPEG, PNG, and WebP files.
 - In-memory image conversion between JPEG, PNG, and WebP using Pillow.
 - Conversion options for JPEG/WebP quality and background color when flattening transparency for JPEG.
-- Domain-specific exceptions for invalid images, unsupported formats, oversized images, and conversion failures.
+- REST API for uploading and converting images, with downloadable binary responses.
+- Domain-specific exceptions mapped to structured HTTP error responses.
 - Automated tests, code quality checks, and static type checking.
 
 ## Planned Features
 
-- [x] Image format conversion core (Python service; no HTTP endpoint yet)
+- [x] Image format conversion core (Python service)
+- [x] REST API endpoint for image conversion
 - [ ] Video format conversion
 - [ ] Audio processing
 - [ ] Document conversion
 - [ ] Batch file processing
-- [ ] REST API endpoint for image conversion and other media processing
+- [ ] REST API endpoints for other media processing
 
-The image conversion core is implemented, but the end-user upload/download API, frontend, and other media workflows are not yet available.
+Image conversion is available through the REST API. The frontend and other media workflows are not yet available.
 
 ## Tech Stack
 
@@ -38,6 +40,7 @@ The image conversion core is implemented, but the end-user upload/download API, 
 - **FastAPI** — Web API framework
 - **Uvicorn** — ASGI server
 - **Pydantic Settings** — Application configuration
+- **python-multipart** — Multipart form and file upload parsing
 - **Pillow** — Image decoding, validation, and conversion
 - **uv** — Dependency and environment management
 - **pytest and pytest-cov** — Automated testing and coverage
@@ -112,14 +115,101 @@ The server is available at `http://127.0.0.1:8000` by default. The `--factory` o
 | Method | Path | Description | Expected response |
 | --- | --- | --- | --- |
 | `GET` | `/health` | Basic application health check | `200` with `{"status": "ok"}` |
+| `POST` | `/api/v1/images/convert` | Convert an uploaded image | `200` with binary image data |
 | `GET` | `/docs` | Interactive Swagger UI | `200` |
 | `GET` | `/openapi.json` | Generated OpenAPI schema | `200` |
 
 The root path `/` is not implemented and currently returns `404 Not Found`.
 
+### Image Conversion API (DEV-005)
+
+**Endpoint:** `POST /api/v1/images/convert`
+
+Send a `multipart/form-data` request containing one image and the desired conversion settings. The supported input and output formats are JPEG, PNG, and WebP (non-animated images). All nine source/target combinations are supported, including re-encoding to the same format.
+
+The file size limit is enforced at the application level.
+Multipart requests may be buffered before endpoint execution.
+A request body size limit should also be configured at the
+reverse proxy level before public deployment.
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `file` | File | Yes | — | Source image; maximum 10 MiB |
+| `target_format` | String | Yes | — | `jpeg`, `png`, or `webp` (`jpg` is not accepted) |
+| `quality` | Integer | No | `85` | 1–100; used for JPEG and WebP, ignored for PNG |
+| `background_color` | String | No | `#FFFFFF` | HEX color in `#RRGGBB` format; used when flattening transparency for JPEG |
+
+The input must not exceed **10 MiB (10,485,760 bytes)** or **25,000,000 pixels**. The actual input format is detected from the file contents, not its extension. PNG and WebP preserve transparency; JPEG composites transparent pixels over the selected background color.
+
+#### Example request
+
+Start the API as described above and use an existing local file named `example.png`.
+
+**PowerShell (Windows):**
+
+```powershell
+curl.exe --fail -X POST "http://127.0.0.1:8000/api/v1/images/convert" -F "file=@example.png" -F "target_format=jpeg" -F "quality=85" -F "background_color=#FFFFFF" --output converted.jpg
+```
+
+**macOS/Linux:**
+
+```bash
+curl --fail -X POST "http://127.0.0.1:8000/api/v1/images/convert" \
+  -F "file=@example.png" \
+  -F "target_format=jpeg" \
+  -F "quality=85" \
+  -F "background_color=#FFFFFF" \
+  --output converted.jpg
+```
+
+Alternatively, open [Swagger UI](http://127.0.0.1:8000/docs), select the conversion endpoint, click **Try it out**, choose a file and target format, and execute the request.
+
+#### Successful response
+
+The API returns HTTP `200 OK` with the converted image as binary data, not JSON. For JPEG, the response headers include:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: image/jpeg
+Content-Disposition: attachment; filename="converted.jpg"
+```
+
+| Target format | Content-Type | Download filename |
+| --- | --- | --- |
+| `jpeg` | `image/jpeg` | `converted.jpg` |
+| `png` | `image/png` | `converted.png` |
+| `webp` | `image/webp` | `converted.webp` |
+
+The endpoint reads up to the input size limit plus one byte, closes the uploaded file, and runs synchronous image conversion in a worker thread to avoid blocking the event loop.
+
+#### Error responses
+
+Domain errors return `application/json` with an `error` code and a `message`.
+
+| HTTP status | Error code | Meaning |
+| --- | --- | --- |
+| `413` | `image_too_large` | Input file or pixel limit exceeded |
+| `415` | `unsupported_image_format` | Unsupported source format or animation |
+| `422` | `invalid_image` | Empty, corrupt, or undecodable image |
+| `422` | `invalid_conversion_options` | Invalid domain conversion settings |
+| `500` | `image_conversion_failed` | Internal conversion failure |
+
+Example domain error (`422`):
+
+```json
+{
+  "error": "invalid_image",
+  "message": "Corrupted image or invalid data"
+}
+```
+
+Internal conversion failures return the generic message `Image conversion failed` without exposing internal exception details.
+
+Missing required fields and invalid multipart parameter values return HTTP `422` using FastAPI's standard validation response with a `detail` array, rather than the domain error structure above.
+
 ### Image Conversion Core (DEV-004)
 
-The conversion core is a Python service, **not yet an HTTP endpoint**. It supports all nine source/target combinations of JPEG, PNG, and WebP, including re-encoding to the same format.
+The conversion core is a reusable Python service used by the REST API. It can also be called directly. It supports all nine source/target combinations of JPEG, PNG, and WebP, including re-encoding to the same format.
 
 **Input validation** is performed by `creatorflow.services.image_validator.validate_image(data)`. It accepts image bytes, detects the actual format using Pillow, verifies and decodes the image, and rejects:
 
@@ -174,7 +264,7 @@ The service exposes domain exceptions from `creatorflow.domain.exceptions`:
 | `InvalidConversionOptionsError` | Invalid conversion settings |
 | `ImageConversionError` | Other conversion/encoding failure |
 
-These are Python exceptions; HTTP status mapping is planned for DEV-005.
+These Python exceptions are mapped to HTTP responses by the API exception handler described above.
 
 ## Development Checks
 
@@ -190,12 +280,12 @@ Run tests with coverage and enforce the minimum 80% threshold:
 uv run pytest --cov=creatorflow --cov-report=term-missing --cov-fail-under=80
 ```
 
-Check linting, formatting, and types across application and test code:
+Check linting and formatting across the repository, and static types in application code:
 
 ```bash
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy
+uv run mypy src
 ```
 
 Check the dependency lockfile:
@@ -221,7 +311,11 @@ creatorflow/
 │   └── creatorflow/
 │       ├── api/
 │       │   ├── routes/
-│       │   │   └── health.py
+│       │   │   ├── health.py
+│       │   │   └── images.py
+│       │   ├── schemas/
+│       │   │   └── image.py
+│       │   ├── exception_handlers.py
 │       │   └── router.py
 │       ├── core/
 │       │   └── config.py
@@ -232,13 +326,15 @@ creatorflow/
 │       │   ├── image_converter.py
 │       │   └── image_validator.py
 │       ├── utils/
+│       │   ├── colors.py
 │       │   └── filenames.py
 │       ├── __init__.py
 │       ├── main.py
 │       └── py.typed
 ├── tests/
 │   ├── api/
-│   │   └── test_health.py
+│   │   ├── test_health.py
+│   │   └── test_images.py
 │   ├── domain/
 │   │   └── test_image.py
 │   ├── services/
@@ -254,7 +350,7 @@ creatorflow/
 └── README.md
 ```
 
-The structure will evolve as new modules are introduced.
+Selected project files are shown; the structure will evolve as new modules are introduced.
 
 ## Roadmap
 
@@ -262,7 +358,7 @@ The structure will evolve as new modules are introduced.
 2. [x] Implement initial reusable filename utility.
 3. [x] Introduce the FastAPI application skeleton, configuration, and health endpoint.
 4. [x] DEV-004: Implement image domain contracts, validation, conversion, and unit tests.
-5. [ ] DEV-005: Expose image conversion through a FastAPI upload/download endpoint.
+5. [x] DEV-005: Expose image conversion through a FastAPI upload/download endpoint.
 6. [ ] Add batch processing and expand media-processing capabilities to video, audio, and documents.
 
 ## License

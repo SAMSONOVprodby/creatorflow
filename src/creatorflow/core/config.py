@@ -10,3 +10,6 @@ class Settings(BaseSettings):
     app_version: str = "0.1.0"
     debug: bool = False
     environment: Literal["development", "testing", "production"] = "development"
+
+
+settings = Settings()

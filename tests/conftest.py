@@ -22,3 +22,17 @@ def valid_png_bytes() -> bytes:
     with io.BytesIO() as buffer, Image.new("RGB", (8, 8), "red") as image:
         image.save(buffer, format="PNG")
         return buffer.getvalue()
+
+
+@pytest.fixture
+def transparent_png_bytes() -> bytes:
+    with io.BytesIO() as buffer, Image.new("RGBA", (8, 8), (255, 0, 0, 0)) as image:
+        image.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+
+@pytest.fixture
+def valid_gif_bytes() -> bytes:
+    with io.BytesIO() as buffer, Image.new("RGB", (8, 8), "red") as gif:
+        gif.save(buffer, format="GIF")
+        return buffer.getvalue()
