@@ -1,0 +1,44 @@
+**/.DS_Store
+**/__pycache__
+**/.venv
+**/.classpath
+**/.dockerignore
+**/.env
+**/.git
+**/.gitignore
+**/.project
+**/.settings
+**/.toolstarget
+**/.vs
+**/.vscode
+**/*.*proj.user
+**/*.dbmdl
+**/*.jfm
+**/bin
+**/charts
+**/docker-compose*
+**/compose.y*ml
+**/Dockerfile*
+**/node_modules
+**/npm-debug.log
+**/obj
+**/secrets.dev.yaml
+**/values.dev.yaml
+**/.mypy_cache
+**/.pytest_cache
+**/.ruff_cache
+
+# Tests and coverage
+tests/
+**/.coverage
+**/.coverage.*
+htmlcov/
+coverage.xml
+
+# Environment files
+**/.env.*
+!**/.env.example
+
+# Development and CI
+.github/
+.idea/

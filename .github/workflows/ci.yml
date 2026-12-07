@@ -41,3 +41,55 @@ jobs:
 
       - name: Pytest
         run: uv run --locked pytest --cov=creatorflow --cov-report=term-missing --cov-fail-under=80
+
+  docker:
+    name: Docker Build & Healthcheck
+    runs-on: ubuntu-latest
+    needs: quality
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: creatorflow:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run container
+        run: |
+          docker run -d \
+            --name creatorflow-ci \
+            -p 127.0.0.1:8000:8000 \
+            -e ENVIRONMENT=production \
+            -e DEBUG=false \
+            creatorflow:ci
+
+      - name: Wait for healthcheck
+        run: |
+          timeout 60s bash -c '
+            until curl --fail --silent --show-error \
+              --connect-timeout 2 \
+              --max-time 3 \
+              http://127.0.0.1:8000/health > /dev/null; do
+              sleep 1
+            done
+          '
+          echo "Healthcheck passed!"
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs creatorflow-ci || true
+
+      - name: Stop and remove container
+        if: always()
+        run: docker rm -f creatorflow-ci || true

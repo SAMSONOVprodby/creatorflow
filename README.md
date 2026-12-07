@@ -2,7 +2,7 @@
 
 **CreatorFlow** is a Python-based media processing project designed to simplify file conversion and content preparation workflows for creators.
 
-> 🚧 **Project status:** Early development. The image conversion core (DEV-004) and REST API (DEV-005) are implemented and tested. Image conversion is available through both a Python service and an HTTP upload/download endpoint.
+> 🚧 **Project status:** Early development. The image conversion core (DEV-004) and REST API (DEV-005) are implemented and tested. Image conversion is available through both a Python service and an HTTP upload/download endpoint. Docker containerization (DEV-006) is implemented locally; the updated CI workflow is awaiting verification.
 
 ## Overview
 
@@ -21,11 +21,13 @@ The long-term goal is to help content creators automate repetitive media prepara
 - REST API for uploading and converting images, with downloadable binary responses.
 - Domain-specific exceptions mapped to structured HTTP error responses.
 - Automated tests, code quality checks, and static type checking.
+- Docker image and Docker Compose configuration with a non-root runtime user and HTTP healthcheck.
 
 ## Planned Features
 
 - [x] Image format conversion core (Python service)
 - [x] REST API endpoint for image conversion
+- [x] Docker containerization
 - [ ] Video format conversion
 - [ ] Audio processing
 - [ ] Document conversion
@@ -47,6 +49,8 @@ Image conversion is available through the REST API. The frontend and other media
 - **HTTPX** — HTTP client used by API tests
 - **Ruff** — Linting and formatting
 - **mypy** — Static type checking
+- **Docker and Docker Compose** — Container build and runtime
+- **GitHub Actions** — Continuous integration
 
 ## Getting Started
 
@@ -109,6 +113,38 @@ uv run uvicorn creatorflow.main:create_app --factory --reload
 ```
 
 The server is available at `http://127.0.0.1:8000` by default. The `--factory` option tells Uvicorn to call `create_app()` to build the FastAPI application. `--reload` is intended for local development.
+
+### Running with Docker (DEV-006)
+
+Install Docker with the Docker Compose v2 plugin (Docker Desktop includes both). Clone the repository as described above. A local Python or uv installation is not required for this option.
+
+From the repository root:
+
+```bash
+docker compose up --build -d
+docker compose ps
+docker compose logs -f api
+```
+
+Open [Swagger UI](http://127.0.0.1:8000/docs) or check [application health](http://127.0.0.1:8000/health). The health endpoint should return HTTP 200 with `{"status": "ok"}`. Allow time for the container status to become `healthy`.
+
+To stop and remove the container and Compose network:
+
+```bash
+docker compose down
+```
+
+The Dockerfile uses Python 3.12 slim and uv 0.13.8, installs locked production dependencies without development dependencies, and starts Uvicorn on port 8000 without reload. The application runs as `app` (UID/GID 10001). Compose sets `ENVIRONMENT=production` and `DEBUG=false`; it does not automatically pass the local `.env` file into the container. The `.dockerignore` excludes local environments, secrets matching the configured patterns, tests and development caches from the build context.
+
+The Docker healthcheck uses Python's standard library to request `/health` every 30 seconds, with a 5-second timeout, three retries and a 10-second start period. Compose uses `restart: unless-stopped`; an unhealthy status alone does not trigger a restart.
+
+To verify the runtime user:
+
+```bash
+docker compose exec api id
+```
+
+Expected UID and GID: `10001`. Stop any locally running development server before starting Compose if port 8000 is occupied. Compose publishes port 8000 on host interfaces; this configuration is intended for local testing, not public deployment. Production deployment still requires appropriate network restrictions, HTTPS, request size and resource limits.
 
 ### API Endpoints
 
@@ -300,6 +336,15 @@ Automatically format code:
 uv run ruff format .
 ```
 
+## Continuous Integration
+
+The GitHub Actions workflow (`.github/workflows/ci.yml`) runs on pull requests targeting `main` and pushes to `main`.
+
+- **Python Quality Checks:** installs locked dependencies, runs Ruff lint and format checks, mypy and pytest with a minimum coverage threshold of 80%.
+- **Docker Build & Healthcheck:** runs after successful Python checks, builds and loads the image using Docker Buildx with GitHub Actions caching, starts a container with production settings and waits up to 60 seconds for the HTTP health endpoint. Container logs are printed on failure and cleanup is attempted regardless of the result. The Docker job has a 10-minute timeout.
+
+The Docker smoke test checks HTTP availability, not the Docker health status itself. No image is published to a registry and no deployment is performed. The updated workflow must pass in GitHub Actions before DEV-006 is merged.
+
 ## Project Structure
 
 ```text
@@ -340,10 +385,15 @@ creatorflow/
 │   ├── services/
 │   │   ├── test_image_converter.py
 │   │   └── test_image_validator.py
+│   ├── utils/
+│   │   └── test_colors.py
 │   ├── conftest.py
 │   ├── test_config.py
 │   ├── test_filenames.py
 │   └── test_main.py
+├── .dockerignore
+├── Dockerfile
+├── compose.yaml
 ├── .env.example
 ├── pyproject.toml
 ├── uv.lock
@@ -359,7 +409,9 @@ Selected project files are shown; the structure will evolve as new modules are i
 3. [x] Introduce the FastAPI application skeleton, configuration, and health endpoint.
 4. [x] DEV-004: Implement image domain contracts, validation, conversion, and unit tests.
 5. [x] DEV-005: Expose image conversion through a FastAPI upload/download endpoint.
-6. [ ] Add batch processing and expand media-processing capabilities to video, audio, and documents.
+6. [ ] DEV-006: Docker containerization and CI (local implementation complete; CI verification pending).
+7. [ ] DEV-007: Database integration.
+8. [ ] Add batch processing and expand media-processing capabilities to video, audio, and documents.
 
 ## License
 
