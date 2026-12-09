@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     db_user: str = "creatorflow"
     db_password: SecretStr = SecretStr("")
     db_name: str = "creatorflow"
+    db_enabled: bool = False
 
     @property
     def database_url(self) -> URL:

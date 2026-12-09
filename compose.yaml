@@ -13,6 +13,7 @@ services:
       DB_USER: ${DB_USER:?DB_USER is required}
       DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
       DB_NAME: ${DB_NAME:?DB_NAME is required}
+      DB_ENABLED: "true"
     restart: unless-stopped
     depends_on:
       db:
