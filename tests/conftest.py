@@ -11,7 +11,13 @@ from creatorflow.main import create_app
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
-    app = create_app(Settings(environment="testing", _env_file=None))
+    app = create_app(
+        Settings(
+            environment="testing",
+            db_enabled=False,
+            _env_file=None,
+        )
+    )
 
     with TestClient(app) as test_client:
         yield test_client
