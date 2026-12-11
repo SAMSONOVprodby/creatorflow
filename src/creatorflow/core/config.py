@@ -1,6 +1,8 @@
 from typing import Literal
 
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
@@ -11,5 +13,20 @@ class Settings(BaseSettings):
     debug: bool = False
     environment: Literal["development", "testing", "production"] = "development"
 
+    db_host: str = "127.0.0.1"
+    db_port: int = Field(default=5432, ge=1, le=65535)
+    db_user: str = "creatorflow"
+    db_password: SecretStr = SecretStr("")
+    db_name: str = "creatorflow"
+    db_enabled: bool = False
 
-settings = Settings()
+    @property
+    def database_url(self) -> URL:
+        return URL.create(
+            drivername="postgresql+asyncpg",
+            username=self.db_user,
+            password=self.db_password.get_secret_value(),
+            host=self.db_host,
+            port=self.db_port,
+            database=self.db_name,
+        )

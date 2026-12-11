@@ -2,7 +2,7 @@
 
 **CreatorFlow** is a Python-based media processing project designed to simplify file conversion and content preparation workflows for creators.
 
-> 🚧 **Project status:** Early development. The image conversion core (DEV-004) and REST API (DEV-005) are implemented and tested. Image conversion is available through both a Python service and an HTTP upload/download endpoint. Docker containerization (DEV-006) is implemented locally; the updated CI workflow is awaiting verification.
+> 🚧 **Project status:** Early development. Image conversion (DEV-004/005) and Docker containerization (DEV-006) are implemented. PostgreSQL integration (DEV-007), readiness checks, baseline migration and database tests are implemented and verified locally. The updated GitHub Actions workflow and final DEV-007 merge are pending verification.
 
 ## Overview
 
@@ -23,11 +23,16 @@ The long-term goal is to help content creators automate repetitive media prepara
 - Automated tests, code quality checks, and static type checking.
 - Docker image and Docker Compose configuration with a non-root runtime user and HTTP healthcheck.
 
+- PostgreSQL 17 with persistent Docker storage, asynchronous SQLAlchemy sessions and Alembic migrations.
+- Database readiness endpoint and isolated PostgreSQL integration tests.
+
 ## Planned Features
 
 - [x] Image format conversion core (Python service)
 - [x] REST API endpoint for image conversion
 - [x] Docker containerization
+- [x] Database integration (implemented; final CI verification pending)
+- [ ] Background task processing (Redis and Celery)
 - [ ] Video format conversion
 - [ ] Audio processing
 - [ ] Document conversion
@@ -44,6 +49,10 @@ Image conversion is available through the REST API. The frontend and other media
 - **Pydantic Settings** — Application configuration
 - **python-multipart** — Multipart form and file upload parsing
 - **Pillow** — Image decoding, validation, and conversion
+- **PostgreSQL 17** — Relational database
+- **SQLAlchemy 2.0** — Asynchronous database access and ORM foundation
+- **asyncpg** — Asynchronous PostgreSQL driver
+- **Alembic** — Database schema migrations
 - **uv** — Dependency and environment management
 - **pytest and pytest-cov** — Automated testing and coverage
 - **HTTPX** — HTTP client used by API tests
@@ -59,6 +68,7 @@ Image conversion is available through the REST API. The frontend and other media
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
 - Git
+- Docker with Docker Compose v2 for containerized PostgreSQL and integration tests
 
 ### Installation
 
@@ -95,18 +105,51 @@ cp .env.example .env
 
 Supported settings:
 
-| Variable | Default | Description |
+| Variable | Default in Settings | Description |
 | --- | --- | --- |
 | `APP_NAME` | `CreatorFlow` | Application title shown in API documentation |
 | `APP_VERSION` | `0.1.0` | Application version |
 | `DEBUG` | `false` | Enable or disable FastAPI debug mode |
 | `ENVIRONMENT` | `development` | `development`, `testing`, or `production` |
+| `DB_ENABLED` | `false` | Enable database integration |
+| `DB_HOST` | `127.0.0.1` | PostgreSQL hostname |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `DB_USER` | `creatorflow` | Database username |
+| `DB_PASSWORD` | Empty | Database password |
+| `DB_NAME` | `creatorflow` | Database name |
+
+Database integration is disabled by default in `Settings`, but enabled in `.env.example` and the main Docker Compose configuration. When enabled, a non-empty password is required. Replace the example password `change_me` before initializing the local database; never use it in production. Environment variables override values from `.env`.
 
 The `.env` file is intended for local configuration and should not be committed. Use `.env.example` as the shareable template.
 
+### Local Database Setup (DEV-007)
+
+Create `.env` as described above and configure the database credentials. Start only PostgreSQL from the repository root:
+
+```bash
+docker compose up -d --wait db
+```
+
+Apply the migrations before starting the API:
+
+```bash
+uv run --locked alembic upgrade head
+```
+
+Inspect the current revision and check for supported schema differences:
+
+```bash
+uv run --locked alembic current
+uv run --locked alembic check
+```
+
+The initial baseline revision is `9e914f393f1c`. No business tables have been introduced yet. Alembic uses the database settings independently of `DB_ENABLED`; `alembic check` detects supported differences against SQLAlchemy metadata, not every possible schema discrepancy.
+
+The application creates an asynchronous engine and session factory during its lifespan when database integration is enabled, and disposes the engine on shutdown. Sessions are request-scoped; writes require an explicit transaction or commit. Startup alone does not establish database connectivity.
+
 ### Running the API
 
-Start the development server from the repository root:
+After applying migrations (if using PostgreSQL), start the development server from the repository root. To run without PostgreSQL, set `DB_ENABLED=false` in `.env` or the environment:
 
 ```bash
 uv run uvicorn creatorflow.main:create_app --factory --reload
@@ -114,27 +157,36 @@ uv run uvicorn creatorflow.main:create_app --factory --reload
 
 The server is available at `http://127.0.0.1:8000` by default. The `--factory` option tells Uvicorn to call `create_app()` to build the FastAPI application. `--reload` is intended for local development.
 
-### Running with Docker (DEV-006)
+### Running with Docker (DEV-006/007)
 
 Install Docker with the Docker Compose v2 plugin (Docker Desktop includes both). Clone the repository as described above. A local Python or uv installation is not required for this option.
 
-From the repository root:
+Create `.env` and configure the database credentials first. From the repository root, run each command in order and proceed only if it succeeds:
 
 ```bash
-docker compose up --build -d
+docker compose build api
+docker compose up -d --wait db
+docker compose run --rm --no-deps api alembic upgrade head
+docker compose up -d --wait api
 docker compose ps
 docker compose logs -f api
 ```
 
 Open [Swagger UI](http://127.0.0.1:8000/docs) or check [application health](http://127.0.0.1:8000/health). The health endpoint should return HTTP 200 with `{"status": "ok"}`. Allow time for the container status to become `healthy`.
 
-To stop and remove the container and Compose network:
+Check [database readiness](http://127.0.0.1:8000/ready) as well. Migrations run as a separate one-off command rather than during API startup to avoid competing migration attempts by multiple instances.
+
+PostgreSQL uses the named volume `pg_data` and exposes port 5432 only on `127.0.0.1`. The API container connects to `db:5432` using credentials supplied through Compose.
+
+To stop and remove the containers and Compose network while preserving database data:
 
 ```bash
 docker compose down
 ```
 
-The Dockerfile uses Python 3.12 slim and uv 0.13.8, installs locked production dependencies without development dependencies, and starts Uvicorn on port 8000 without reload. The application runs as `app` (UID/GID 10001). Compose sets `ENVIRONMENT=production` and `DEBUG=false`; it does not automatically pass the local `.env` file into the container. The `.dockerignore` excludes local environments, secrets matching the configured patterns, tests and development caches from the build context.
+**Warning:** `docker compose down -v` removes the database volume and its data. Changing initialization credentials in `.env` does not automatically update an existing PostgreSQL database.
+
+The Dockerfile uses Python 3.12 slim and uv 0.13.8, installs locked production dependencies without development dependencies, and starts Uvicorn on port 8000 without reload. The application runs as `app` (UID/GID 10001). Compose sets `ENVIRONMENT=production` and `DEBUG=false`; it passes the required database settings explicitly and does not inject the entire local `.env` file into the container. The `.dockerignore` excludes local environments, secrets matching the configured patterns, tests and development caches from the build context.
 
 The Docker healthcheck uses Python's standard library to request `/health` every 30 seconds, with a 5-second timeout, three retries and a 10-second start period. Compose uses `restart: unless-stopped`; an unhealthy status alone does not trigger a restart.
 
@@ -151,11 +203,24 @@ Expected UID and GID: `10001`. Stop any locally running development server befor
 | Method | Path | Description | Expected response |
 | --- | --- | --- | --- |
 | `GET` | `/health` | Basic application health check | `200` with `{"status": "ok"}` |
+| `GET` | `/ready` | Database readiness check | `200` or `503` |
 | `POST` | `/api/v1/images/convert` | Convert an uploaded image | `200` with binary image data |
 | `GET` | `/docs` | Interactive Swagger UI | `200` |
 | `GET` | `/openapi.json` | Generated OpenAPI schema | `200` |
 
 The root path `/` is not implemented and currently returns `404 Not Found`.
+
+### Liveness and Readiness
+
+`GET /health` checks HTTP application liveness independently of PostgreSQL. `GET /ready` checks database connectivity when database integration is enabled.
+
+| Database state | HTTP status | Response |
+| --- | --- | --- |
+| Available | 200 | `{"status":"ready","database":"ok"}` |
+| Disabled | 200 | `{"status":"ready","database":"disabled"}` |
+| Unavailable or engine missing | 503 | `{"status":"not_ready","database":"unavailable"}` |
+
+The database check executes `SELECT 1` with a three-second timeout covering connection acquisition and query execution. It does not validate migration status or schema correctness. Docker continues to use `/health` for its container healthcheck.
 
 ### Image Conversion API (DEV-005)
 
@@ -304,7 +369,7 @@ These Python exceptions are mapped to HTTP responses by the API exception handle
 
 ## Development Checks
 
-Run the test suite:
+Run the default test suite without PostgreSQL (database integration tests are skipped unless explicitly enabled):
 
 ```bash
 uv run pytest -v
@@ -336,6 +401,32 @@ Automatically format code:
 uv run ruff format .
 ```
 
+### Database Integration Tests
+
+Integration tests use a separate PostgreSQL 17 Alpine container defined in `compose.test.yaml`, with project name `creatorflow-test`, host address `127.0.0.1:55432`, database and user `creatorflow_test`, and test-only password `local_test_only`. Storage uses tmpfs; test data is not retained when the container stops. Never use these credentials for a real database.
+
+**PowerShell (Windows):**
+
+```powershell
+docker compose -f compose.test.yaml -p creatorflow-test up -d --wait
+$env:RUN_DB_INTEGRATION = "1"
+uv run --locked pytest tests/integration -v
+Remove-Item Env:RUN_DB_INTEGRATION
+docker compose -f compose.test.yaml -p creatorflow-test down
+```
+
+**macOS/Linux:**
+
+```bash
+docker compose -f compose.test.yaml -p creatorflow-test up -d --wait
+RUN_DB_INTEGRATION=1 uv run --locked pytest tests/integration -v
+docker compose -f compose.test.yaml -p creatorflow-test down
+```
+
+Run the full suite with coverage while the test database is running and `RUN_DB_INTEGRATION=1` is set to include the integration tests. The tests verify real connectivity, commit, rollback, exception handling, session cleanup, transaction isolation and readiness. They create and remove their own temporary test tables; CI additionally applies and checks migrations before running them.
+
+The latest local full-suite verification reported 188 passing tests and 97.67% statement coverage. Without integration tests enabled, 181 tests passed and seven were skipped. The known Starlette TestClient HTTPX deprecation warning remains non-blocking.
+
 ## Continuous Integration
 
 The GitHub Actions workflow (`.github/workflows/ci.yml`) runs on pull requests targeting `main` and pushes to `main`.
@@ -343,7 +434,9 @@ The GitHub Actions workflow (`.github/workflows/ci.yml`) runs on pull requests t
 - **Python Quality Checks:** installs locked dependencies, runs Ruff lint and format checks, mypy and pytest with a minimum coverage threshold of 80%.
 - **Docker Build & Healthcheck:** runs after successful Python checks, builds and loads the image using Docker Buildx with GitHub Actions caching, starts a container with production settings and waits up to 60 seconds for the HTTP health endpoint. Container logs are printed on failure and cleanup is attempted regardless of the result. The Docker job has a 10-minute timeout.
 
-The Docker smoke test checks HTTP availability, not the Docker health status itself. No image is published to a registry and no deployment is performed. The updated workflow must pass in GitHub Actions before DEV-006 is merged.
+- **Database Integration Tests (`database`):** runs independently of `quality` on Ubuntu, starts a PostgreSQL 17 Alpine service container on port 55432, installs locked dependencies, runs `alembic upgrade head`, `alembic check`, and the seven integration tests with `RUN_DB_INTEGRATION=1`. GitHub Actions removes the service container after the job.
+
+The `quality` job does not require PostgreSQL; `docker` depends on `quality`. The Docker smoke test runs with database integration disabled by default and checks HTTP availability, not the Docker health status itself. No image is published to a registry and no deployment is performed. The updated database workflow has been verified locally; GitHub Actions verification is pending before the DEV-007 merge.
 
 ## Project Structure
 
@@ -352,6 +445,11 @@ creatorflow/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
+├── migrations/
+│   ├── versions/
+│   │   └── 9e914f393f1c_initial_database_baseline.py
+│   ├── env.py
+│   └── script.py.mako
 ├── src/
 │   └── creatorflow/
 │       ├── api/
@@ -360,10 +458,16 @@ creatorflow/
 │       │   │   └── images.py
 │       │   ├── schemas/
 │       │   │   └── image.py
+│       │   ├── dependencies.py
 │       │   ├── exception_handlers.py
 │       │   └── router.py
 │       ├── core/
 │       │   └── config.py
+│       ├── db/
+│       │   ├── __init__.py
+│       │   ├── base.py
+│       │   ├── health.py
+│       │   └── session.py
 │       ├── domain/
 │       │   ├── exceptions.py
 │       │   └── image.py
@@ -382,6 +486,8 @@ creatorflow/
 │   │   └── test_images.py
 │   ├── domain/
 │   │   └── test_image.py
+│   ├── integration/
+│   │   └── test_database_integration.py
 │   ├── services/
 │   │   ├── test_image_converter.py
 │   │   └── test_image_validator.py
@@ -389,11 +495,14 @@ creatorflow/
 │   │   └── test_colors.py
 │   ├── conftest.py
 │   ├── test_config.py
+│   ├── test_database_unit.py
 │   ├── test_filenames.py
 │   └── test_main.py
 ├── .dockerignore
 ├── Dockerfile
+├── alembic.ini
 ├── compose.yaml
+├── compose.test.yaml
 ├── .env.example
 ├── pyproject.toml
 ├── uv.lock
@@ -409,9 +518,13 @@ Selected project files are shown; the structure will evolve as new modules are i
 3. [x] Introduce the FastAPI application skeleton, configuration, and health endpoint.
 4. [x] DEV-004: Implement image domain contracts, validation, conversion, and unit tests.
 5. [x] DEV-005: Expose image conversion through a FastAPI upload/download endpoint.
-6. [ ] DEV-006: Docker containerization and CI (local implementation complete; CI verification pending).
-7. [ ] DEV-007: Database integration.
-8. [ ] Add batch processing and expand media-processing capabilities to video, audio, and documents.
+6. [x] DEV-006: Docker containerization and CI.
+7. [ ] DEV-007: Database integration (implemented and tested locally; final CI verification and merge pending).
+8. [ ] DEV-008: Background task processing with Redis and Celery.
+9. [ ] DEV-009: File storage.
+10. [ ] DEV-010: Processing jobs.
+11. [ ] DEV-011: Authentication and users.
+12. [ ] Add batch processing and expand media-processing capabilities to video, audio, and documents.
 
 ## License
 

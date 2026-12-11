@@ -93,3 +93,55 @@ jobs:
       - name: Stop and remove container
         if: always()
         run: docker rm -f creatorflow-ci || true
+  
+  database:
+    name: Database Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ENVIRONMENT: testing
+      DB_ENABLED: "true"
+      DB_USER: creatorflow_test
+      DB_PASSWORD: local_test_only
+      DB_NAME: creatorflow_test
+      DB_HOST: 127.0.0.1
+      DB_PORT: "55432"
+      RUN_DB_INTEGRATION: "1"
+    services:
+      postgresql:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: creatorflow_test
+          POSTGRES_PASSWORD: local_test_only
+          POSTGRES_DB: creatorflow_test
+        ports:
+          - "55432:5432"
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U creatorflow_test -d creatorflow_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --locked --dev
+
+      - name: Apply database migrations
+        run: uv run --locked alembic upgrade head
+
+      - name: Check database migrations
+        run: uv run --locked alembic check
+
+      - name: Run integration tests
+        run: uv run --locked pytest tests/integration -v
