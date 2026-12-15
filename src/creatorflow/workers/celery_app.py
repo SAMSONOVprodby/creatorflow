@@ -11,6 +11,7 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
         "creatorflow",
         broker=settings.redis_broker_url,
         backend=settings.redis_result_backend_url,
+        include=["creatorflow.workers.tasks.system"],
     )
 
     app.conf.update(
