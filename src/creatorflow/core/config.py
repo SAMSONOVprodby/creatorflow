@@ -1,4 +1,5 @@
 from typing import Literal
+from urllib.parse import quote
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,3 +37,17 @@ class Settings(BaseSettings):
             port=self.db_port,
             database=self.db_name,
         )
+
+    @property
+    def redis_broker_url(self) -> str:
+        return self._build_redis_url(self.redis_broker_db)
+
+    @property
+    def redis_result_backend_url(self) -> str:
+        return self._build_redis_url(self.redis_result_db)
+
+    def _build_redis_url(self, database: int) -> str:
+        if self.redis_password.get_secret_value():
+            redis_password = quote(self.redis_password.get_secret_value(), safe="")
+            return f"redis://:{redis_password}@{self.redis_host}:{self.redis_port}/{database}"
+        return f"redis://{self.redis_host}:{self.redis_port}/{database}"
