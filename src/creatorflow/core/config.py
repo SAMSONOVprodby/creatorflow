@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     db_name: str = "creatorflow"
     db_enabled: bool = False
 
+    redis_host: str = "127.0.0.1"
+    redis_port: int = Field(default=6379, ge=1, le=65535)
+    redis_password: SecretStr = SecretStr("")
+    redis_broker_db: int = Field(default=0, ge=0, le=15)
+    redis_result_db: int = Field(default=1, ge=0, le=15)
+
     @property
     def database_url(self) -> URL:
         return URL.create(
