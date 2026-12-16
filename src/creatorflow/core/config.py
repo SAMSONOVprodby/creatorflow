@@ -1,7 +1,7 @@
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import quote
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     redis_broker_db: int = Field(default=0, ge=0, le=15)
     redis_result_db: int = Field(default=1, ge=0, le=15)
 
+    celery_task_soft_time_limit: int = Field(default=240, ge=1)
+    celery_task_time_limit: int = Field(default=300, ge=1)
+    celery_worker_prefetch_multiplier: int = Field(default=1, ge=1)
+    celery_task_acks_late: bool = False
+    celery_task_reject_on_worker_lost: bool = False
+
     @property
     def database_url(self) -> URL:
         return URL.create(
@@ -51,3 +57,11 @@ class Settings(BaseSettings):
             redis_password = quote(self.redis_password.get_secret_value(), safe="")
             return f"redis://:{redis_password}@{self.redis_host}:{self.redis_port}/{database}"
         return f"redis://{self.redis_host}:{self.redis_port}/{database}"
+
+    @model_validator(mode="after")
+    def check_celery_task_time_limit(self) -> Self:
+        if self.celery_task_time_limit <= self.celery_task_soft_time_limit:
+            raise ValueError(
+                "celery_task_time_limit must be greater than celery_task_soft_time_limit"
+            )
+        return self

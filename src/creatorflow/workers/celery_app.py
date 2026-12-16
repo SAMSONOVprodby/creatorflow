@@ -25,6 +25,11 @@ def create_celery_app(settings: Settings | None = None) -> Celery:
         result_expires=3600,
         broker_connection_retry_on_startup=True,
         task_always_eager=False,
+        task_soft_time_limit=settings.celery_task_soft_time_limit,
+        task_time_limit=settings.celery_task_time_limit,
+        worker_prefetch_multiplier=settings.celery_worker_prefetch_multiplier,
+        task_acks_late=settings.celery_task_acks_late,
+        task_reject_on_worker_lost=settings.celery_task_reject_on_worker_lost,
     )
 
     return app
