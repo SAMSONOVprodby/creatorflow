@@ -14,9 +14,16 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
       DB_NAME: ${DB_NAME:?DB_NAME is required}
       DB_ENABLED: "true"
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_BROKER_DB: 0
+      REDIS_RESULT_DB: 1
     restart: unless-stopped
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   db:
@@ -36,6 +43,65 @@ services:
       timeout: 3s
       retries: 5
       start_period: 10s
+  
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    command: >
+      redis-server
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory-policy noeviction
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: production
+      DEBUG: "false"
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_BROKER_DB: 0
+      REDIS_RESULT_DB: 1
+      CELERY_TASK_SOFT_TIME_LIMIT: 240
+      CELERY_TASK_TIME_LIMIT: 300
+      CELERY_WORKER_PREFETCH_MULTIPLIER: 1
+      CELERY_TASK_ACKS_LATE: "false"
+      CELERY_TASK_REJECT_ON_WORKER_LOST: "false"
+    command:
+      - celery
+      - -A
+      - creatorflow.workers.celery_app:celery_app
+      - worker
+      - --loglevel=info
+      - --pool=prefork
+      - --concurrency=2
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A creatorflow.workers.celery_app:celery_app inspect --timeout=5 ping -d celery@$$HOSTNAME | grep -q OK"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+    stop_grace_period: 310s
+    depends_on:
+      redis:
+        condition: service_healthy
+
 
 volumes:
   pg_data:
+  redis_data:

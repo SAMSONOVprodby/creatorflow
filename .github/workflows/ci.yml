@@ -144,4 +144,41 @@ jobs:
         run: uv run --locked alembic check
 
       - name: Run integration tests
-        run: uv run --locked pytest tests/integration -v
+        run: uv run --locked pytest tests/integration/test_database_integration.py -v
+  
+  celery-integration:
+    name: Celery Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ENVIRONMENT: testing
+      RUN_CELERY_INTEGRATION: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --locked --dev
+
+      - name: Start test infrastructure
+        run: docker compose -f compose.test.yaml up -d --build --wait test-redis test-worker
+
+      - name: Run Celery integration tests
+        run: uv run --locked pytest tests/integration/test_celery_integration.py -v
+
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose -f compose.test.yaml logs --no-color test-redis test-worker
+
+      - name: Stop test infrastructure
+        if: always()
+        run: docker compose -f compose.test.yaml down

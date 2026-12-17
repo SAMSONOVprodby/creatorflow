@@ -2,7 +2,7 @@
 
 **CreatorFlow** is a Python-based media processing project designed to simplify file conversion and content preparation workflows for creators.
 
-> 🚧 **Project status:** Early development. Image conversion (DEV-004/005) and Docker containerization (DEV-006) are implemented. PostgreSQL integration (DEV-007), readiness checks, baseline migration and database tests are implemented and verified locally. The updated GitHub Actions workflow and final DEV-007 merge are pending verification.
+> 🚧 **Project status:** Early development. Image conversion, Docker containerization, PostgreSQL integration, and Redis/Celery background task infrastructure are implemented. DEV-008 has passed local tests and all four GitHub Actions checks; final documentation and merge are pending. Image conversion remains a synchronous HTTP workflow.
 
 ## Overview
 
@@ -25,14 +25,16 @@ The long-term goal is to help content creators automate repetitive media prepara
 
 - PostgreSQL 17 with persistent Docker storage, asynchronous SQLAlchemy sessions and Alembic migrations.
 - Database readiness endpoint and isolated PostgreSQL integration tests.
+- Redis 7.4 broker and result backend, Celery workers, diagnostic tasks, retry policies, execution limits, and isolated integration tests.
 
 ## Planned Features
 
 - [x] Image format conversion core (Python service)
 - [x] REST API endpoint for image conversion
 - [x] Docker containerization
-- [x] Database integration (implemented; final CI verification pending)
-- [ ] Background task processing (Redis and Celery)
+- [x] Database integration
+- [x] Background task infrastructure (Redis and Celery)
+- [ ] S3-compatible file storage and persistent processing jobs
 - [ ] Video format conversion
 - [ ] Audio processing
 - [ ] Document conversion
@@ -53,6 +55,8 @@ Image conversion is available through the REST API. The frontend and other media
 - **SQLAlchemy 2.0** — Asynchronous database access and ORM foundation
 - **asyncpg** — Asynchronous PostgreSQL driver
 - **Alembic** — Database schema migrations
+- **Redis 7.4** — Celery message broker and result backend
+- **Celery** — Background task execution and retries
 - **uv** — Dependency and environment management
 - **pytest and pytest-cov** — Automated testing and coverage
 - **HTTPX** — HTTP client used by API tests
@@ -68,7 +72,7 @@ Image conversion is available through the REST API. The frontend and other media
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
 - Git
-- Docker with Docker Compose v2 for containerized PostgreSQL and integration tests
+- Docker with Docker Compose v2 for containerized PostgreSQL, Redis, workers, and integration tests
 
 ### Installation
 
@@ -117,6 +121,16 @@ Supported settings:
 | `DB_USER` | `creatorflow` | Database username |
 | `DB_PASSWORD` | Empty | Database password |
 | `DB_NAME` | `creatorflow` | Database name |
+| `REDIS_HOST` | `127.0.0.1` | Redis hostname |
+| `REDIS_PORT` | `6379` | Redis port |
+| `REDIS_PASSWORD` | Empty | Optional Redis client password |
+| `REDIS_BROKER_DB` | `0` | Logical database for task messages |
+| `REDIS_RESULT_DB` | `1` | Logical database for task results |
+| `CELERY_TASK_SOFT_TIME_LIMIT` | `240` | Soft execution limit in seconds |
+| `CELERY_TASK_TIME_LIMIT` | `300` | Hard execution limit in seconds; must exceed soft limit |
+| `CELERY_WORKER_PREFETCH_MULTIPLIER` | `1` | Prefetch multiplier per worker execution slot |
+| `CELERY_TASK_ACKS_LATE` | `false` | Acknowledge tasks after execution instead of before |
+| `CELERY_TASK_REJECT_ON_WORKER_LOST` | `false` | Allow rejection/redelivery on worker process loss when applicable |
 
 Database integration is disabled by default in `Settings`, but enabled in `.env.example` and the main Docker Compose configuration. When enabled, a non-empty password is required. Replace the example password `change_me` before initializing the local database; never use it in production. Environment variables override values from `.env`.
 
@@ -157,17 +171,17 @@ uv run uvicorn creatorflow.main:create_app --factory --reload
 
 The server is available at `http://127.0.0.1:8000` by default. The `--factory` option tells Uvicorn to call `create_app()` to build the FastAPI application. `--reload` is intended for local development.
 
-### Running with Docker (DEV-006/007)
+### Running with Docker (DEV-006/007/008)
 
 Install Docker with the Docker Compose v2 plugin (Docker Desktop includes both). Clone the repository as described above. A local Python or uv installation is not required for this option.
 
 Create `.env` and configure the database credentials first. From the repository root, run each command in order and proceed only if it succeeds:
 
 ```bash
-docker compose build api
-docker compose up -d --wait db
+docker compose build api worker
+docker compose up -d --wait db redis
 docker compose run --rm --no-deps api alembic upgrade head
-docker compose up -d --wait api
+docker compose up -d --wait
 docker compose ps
 docker compose logs -f api
 ```
@@ -178,13 +192,13 @@ Check [database readiness](http://127.0.0.1:8000/ready) as well. Migrations run 
 
 PostgreSQL uses the named volume `pg_data` and exposes port 5432 only on `127.0.0.1`. The API container connects to `db:5432` using credentials supplied through Compose.
 
-To stop and remove the containers and Compose network while preserving database data:
+To stop and remove the containers and Compose network while preserving named PostgreSQL and Redis volumes:
 
 ```bash
 docker compose down
 ```
 
-**Warning:** `docker compose down -v` removes the database volume and its data. Changing initialization credentials in `.env` does not automatically update an existing PostgreSQL database.
+**Warning:** `docker compose down -v` removes named PostgreSQL and Redis volumes and their data. Changing initialization credentials in `.env` does not automatically update an existing PostgreSQL database.
 
 The Dockerfile uses Python 3.12 slim and uv 0.13.8, installs locked production dependencies without development dependencies, and starts Uvicorn on port 8000 without reload. The application runs as `app` (UID/GID 10001). Compose sets `ENVIRONMENT=production` and `DEBUG=false`; it passes the required database settings explicitly and does not inject the entire local `.env` file into the container. The `.dockerignore` excludes local environments, secrets matching the configured patterns, tests and development caches from the build context.
 
@@ -197,6 +211,82 @@ docker compose exec api id
 ```
 
 Expected UID and GID: `10001`. Stop any locally running development server before starting Compose if port 8000 is occupied. Compose publishes port 8000 on host interfaces; this configuration is intended for local testing, not public deployment. Production deployment still requires appropriate network restrictions, HTTPS, request size and resource limits.
+
+### Background Task Processing (DEV-008)
+
+The background processing infrastructure is independent of the current image conversion endpoint. The API still returns converted images directly; persistent processing jobs, file storage, and asynchronous conversion endpoints are planned for later stages.
+
+```mermaid
+flowchart LR
+    P[Python producer] -->|Task name, ID, arguments| B[Redis broker DB 0]
+    B --> W[Celery worker / prefork]
+    W -->|State and result| R[Redis result backend DB 1]
+    R -->|Result by task ID| P
+```
+
+The producer publishes JSON messages rather than Python code. The worker imports registered tasks and executes them in a separate process. Redis stores temporary task results; it is not the permanent business job history. PostgreSQL will hold durable job records in a later stage.
+
+The main Compose project uses a Redis 7.4 Alpine container with AOF persistence, `appendfsync everysec`, `noeviction`, and the named `redis_data` volume. Redis is published on `127.0.0.1:6379`; containers connect to `redis:6379`. Logical Redis databases are not security boundaries. The default local Redis server does not require authentication; setting `REDIS_PASSWORD` alone does not configure server authentication. Configure authentication and network restrictions before deployment.
+
+#### Start the worker
+
+```bash
+docker compose up -d --build --wait worker
+docker compose logs -f worker
+```
+
+The worker uses the application Dockerfile, Linux prefork pool and concurrency of two. Its healthcheck sends a Celery control ping to the container's own worker node; this does not execute a business task or check every child process. The worker has a 310-second shutdown grace period.
+
+For local development on macOS/Linux, start Redis and run a worker in a separate terminal:
+
+```bash
+docker compose up -d --wait redis
+uv run --locked celery -A creatorflow.workers.celery_app:celery_app worker --loglevel=info --pool=solo --concurrency=1
+```
+
+Use the Docker worker for Linux prefork behavior and execution-limit testing. The solo pool does not provide equivalent time-limit enforcement. Celery does not officially support native Windows workers; use Docker or WSL with appropriate Redis connectivity.
+
+#### Submit a diagnostic task
+
+With the Docker worker running, start a Python shell on the host (using local Redis settings):
+
+```bash
+uv run --locked python
+```
+
+```python
+from celery.result import AsyncResult
+from creatorflow.workers.celery_app import celery_app
+from creatorflow.workers.tasks.system import ping
+
+result = ping.delay("hello celery")
+print(result.id)
+print(result.get(timeout=20))
+# {'status': 'ok', 'message': 'hello celery'}
+
+restored = AsyncResult(result.id, app=celery_app)
+print(restored.status)
+```
+
+`get(timeout=20)` waits for a result; it does not cancel the task or change its execution limit. Avoid blocking on task results inside asynchronous HTTP handlers. `PENDING` may also mean an unknown or expired task ID.
+
+The internal `creatorflow.system.ping` and `creatorflow.system.retry_probe` tasks are diagnostic tasks, not public API endpoints. To demonstrate retry behavior:
+
+```python
+from creatorflow.workers.tasks.system import retry_probe
+
+result = retry_probe.delay(failures_before_success=2)
+print(result.get(timeout=30))
+# {'status': 'ok', 'retries': 2, 'attempts': 3}
+```
+
+#### Reliability and execution settings
+
+- JSON task/result serialization, UTC, started-state tracking, and result expiration after 3,600 seconds.
+- Broker connection retry on worker startup; eager execution disabled by default.
+- The diagnostic retry task retries `ConnectionError` up to three times (four total attempts), with exponential backoff starting at two seconds, a 60-second cap, and jitter. Permanent `ValueError` failures are not retried.
+- Soft and hard task limits default to 240 and 300 seconds. A supported pool can raise a soft-limit exception for cleanup and terminate execution at the hard limit.
+- Early acknowledgements are used for now. Worker loss may lose an acknowledged task; late acknowledgements and redelivery require idempotent processing. Exactly-once execution is not guaranteed.
 
 ### API Endpoints
 
@@ -220,7 +310,7 @@ The root path `/` is not implemented and currently returns `404 Not Found`.
 | Disabled | 200 | `{"status":"ready","database":"disabled"}` |
 | Unavailable or engine missing | 503 | `{"status":"not_ready","database":"unavailable"}` |
 
-The database check executes `SELECT 1` with a three-second timeout covering connection acquisition and query execution. It does not validate migration status or schema correctness. Docker continues to use `/health` for its container healthcheck.
+The database check executes `SELECT 1` with a three-second timeout covering connection acquisition and query execution. It does not validate migration status or schema correctness. The API container continues to use `/health` for its container healthcheck. `/ready` does not check Redis or Celery.
 
 ### Image Conversion API (DEV-005)
 
@@ -369,7 +459,7 @@ These Python exceptions are mapped to HTTP responses by the API exception handle
 
 ## Development Checks
 
-Run the default test suite without PostgreSQL (database integration tests are skipped unless explicitly enabled):
+Run the default test suite without PostgreSQL or Redis (integration tests are skipped unless explicitly enabled):
 
 ```bash
 uv run pytest -v
@@ -408,24 +498,77 @@ Integration tests use a separate PostgreSQL 17 Alpine container defined in `comp
 **PowerShell (Windows):**
 
 ```powershell
-docker compose -f compose.test.yaml -p creatorflow-test up -d --wait
+docker compose -f compose.test.yaml up -d --wait test-db
 $env:RUN_DB_INTEGRATION = "1"
-uv run --locked pytest tests/integration -v
+uv run --locked pytest tests/integration/test_database_integration.py -v
 Remove-Item Env:RUN_DB_INTEGRATION
-docker compose -f compose.test.yaml -p creatorflow-test down
+docker compose -f compose.test.yaml down
 ```
 
 **macOS/Linux:**
 
 ```bash
-docker compose -f compose.test.yaml -p creatorflow-test up -d --wait
-RUN_DB_INTEGRATION=1 uv run --locked pytest tests/integration -v
-docker compose -f compose.test.yaml -p creatorflow-test down
+docker compose -f compose.test.yaml up -d --wait test-db
+RUN_DB_INTEGRATION=1 uv run --locked pytest tests/integration/test_database_integration.py -v
+docker compose -f compose.test.yaml down
 ```
 
 Run the full suite with coverage while the test database is running and `RUN_DB_INTEGRATION=1` is set to include the integration tests. The tests verify real connectivity, commit, rollback, exception handling, session cleanup, transaction isolation and readiness. They create and remove their own temporary test tables; CI additionally applies and checks migrations before running them.
 
-The latest local full-suite verification reported 188 passing tests and 97.67% statement coverage. Without integration tests enabled, 181 tests passed and seven were skipped. The known Starlette TestClient HTTPX deprecation warning remains non-blocking.
+### Celery Integration Tests
+
+The separate `creatorflow-test` Compose project provides `test-redis` on `127.0.0.1:56379` and `test-worker`, which connects to `test-redis:6379`. It uses a separate network and Redis instance, so test tasks are not consumed by the main worker. The worker runs with `ENVIRONMENT=testing`, prefork concurrency of two, and a 15-second shutdown grace period. No named persistent Redis volume is configured for the tests.
+
+**macOS/Linux:**
+
+```bash
+docker compose -f compose.test.yaml up -d --build --wait test-redis test-worker
+RUN_CELERY_INTEGRATION=1 uv run --locked pytest tests/integration/test_celery_integration.py -v
+docker compose -f compose.test.yaml down
+```
+
+**PowerShell (Windows):**
+
+```powershell
+docker compose -f compose.test.yaml up -d --build --wait test-redis test-worker
+$env:RUN_CELERY_INTEGRATION = "1"
+uv run --locked pytest tests/integration/test_celery_integration.py -v
+Remove-Item Env:RUN_CELERY_INTEGRATION
+docker compose -f compose.test.yaml down
+```
+
+The seven tests verify task submission, result retrieval by ID, Unicode serialization, successful retries, exhausted retries, permanent failures, and multiple task submissions. Expected simulated exceptions may appear in worker logs. These tests do not establish exactly-once delivery or measure parallel speedup.
+
+For troubleshooting, inspect logs before removing the containers:
+
+```bash
+docker compose -f compose.test.yaml logs --no-color test-redis test-worker
+```
+
+### Full Test Suite
+
+Start all isolated test services and enable both integration suites. Run these commands from the repository root with no conflicting Celery broker/backend environment overrides.
+
+**macOS/Linux:**
+
+```bash
+docker compose -f compose.test.yaml up -d --build --wait
+RUN_DB_INTEGRATION=1 RUN_CELERY_INTEGRATION=1 uv run --locked pytest --cov=creatorflow --cov-report=term-missing --cov-fail-under=80
+docker compose -f compose.test.yaml down
+```
+
+**PowerShell (Windows):**
+
+```powershell
+docker compose -f compose.test.yaml up -d --build --wait
+$env:RUN_DB_INTEGRATION = "1"
+$env:RUN_CELERY_INTEGRATION = "1"
+uv run --locked pytest --cov=creatorflow --cov-report=term-missing --cov-fail-under=80
+Remove-Item Env:RUN_DB_INTEGRATION, Env:RUN_CELERY_INTEGRATION
+docker compose -f compose.test.yaml down
+```
+
+Latest local full-suite verification: 255 passed, zero skipped, 98.01% statement coverage (345 of 352 statements). The default suite is expected to run 241 tests and skip 14 integration tests. The known Starlette TestClient HTTPX deprecation warning remains non-blocking. Coverage is measured in the pytest process, not across the separate Docker worker processes.
 
 ## Continuous Integration
 
@@ -436,7 +579,9 @@ The GitHub Actions workflow (`.github/workflows/ci.yml`) runs on pull requests t
 
 - **Database Integration Tests (`database`):** runs independently of `quality` on Ubuntu, starts a PostgreSQL 17 Alpine service container on port 55432, installs locked dependencies, runs `alembic upgrade head`, `alembic check`, and the seven integration tests with `RUN_DB_INTEGRATION=1`. GitHub Actions removes the service container after the job.
 
-The `quality` job does not require PostgreSQL; `docker` depends on `quality`. The Docker smoke test runs with database integration disabled by default and checks HTTP availability, not the Docker health status itself. No image is published to a registry and no deployment is performed. The updated database workflow has been verified locally; GitHub Actions verification is pending before the DEV-007 merge.
+- **Celery Integration Tests (`celery-integration`):** runs independently on Ubuntu with a 10-minute timeout, installs locked dependencies, builds and starts the isolated Redis and worker services using Compose, waits for healthchecks, and runs seven Celery integration tests with `RUN_CELERY_INTEGRATION=1`. Logs are printed on failure and cleanup is attempted with `always()`.
+
+The `quality` job does not require PostgreSQL or Redis; `docker` depends on `quality`. The Docker smoke test checks HTTP availability, not the Docker health status itself. No image is published to a registry and no deployment is performed. All four checks passed on the DEV-008 pull request. The Celery check still needs to be configured as required before merging.
 
 ## Project Structure
 
@@ -477,6 +622,12 @@ creatorflow/
 │       ├── utils/
 │       │   ├── colors.py
 │       │   └── filenames.py
+│       ├── workers/
+│       │   ├── __init__.py
+│       │   ├── celery_app.py
+│       │   └── tasks/
+│       │       ├── __init__.py
+│       │       └── system.py
 │       ├── __init__.py
 │       ├── main.py
 │       └── py.typed
@@ -487,17 +638,25 @@ creatorflow/
 │   ├── domain/
 │   │   └── test_image.py
 │   ├── integration/
+│   │   ├── test_celery_integration.py
 │   │   └── test_database_integration.py
 │   ├── services/
 │   │   ├── test_image_converter.py
 │   │   └── test_image_validator.py
 │   ├── utils/
 │   │   └── test_colors.py
+│   ├── workers/
+│   │   ├── test_celery_app.py
+│   │   ├── test_celery_reliability.py
+│   │   ├── test_retry_probe.py
+│   │   └── test_system_tasks.py
 │   ├── conftest.py
 │   ├── test_config.py
 │   ├── test_database_unit.py
 │   ├── test_filenames.py
-│   └── test_main.py
+│   ├── test_main.py
+│   ├── test_redis_config.py
+│   └── test_redis_urls.py
 ├── .dockerignore
 ├── Dockerfile
 ├── alembic.ini
@@ -519,8 +678,8 @@ Selected project files are shown; the structure will evolve as new modules are i
 4. [x] DEV-004: Implement image domain contracts, validation, conversion, and unit tests.
 5. [x] DEV-005: Expose image conversion through a FastAPI upload/download endpoint.
 6. [x] DEV-006: Docker containerization and CI.
-7. [ ] DEV-007: Database integration (implemented and tested locally; final CI verification and merge pending).
-8. [ ] DEV-008: Background task processing with Redis and Celery.
+7. [x] DEV-007: Database integration.
+8. [x] DEV-008: Background task infrastructure with Redis and Celery (implemented and verified; merge pending).
 9. [ ] DEV-009: File storage.
 10. [ ] DEV-010: Processing jobs.
 11. [ ] DEV-011: Authentication and users.
